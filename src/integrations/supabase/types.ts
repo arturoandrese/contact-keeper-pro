@@ -402,6 +402,7 @@ export type Database = {
           label: string | null
           match_cargos: string[]
           match_terms: string[]
+          require_verified_agency: boolean
           subject: string
           updated_at: string
         }
@@ -413,6 +414,7 @@ export type Database = {
           label?: string | null
           match_cargos?: string[]
           match_terms?: string[]
+          require_verified_agency?: boolean
           subject: string
           updated_at?: string
         }
@@ -423,6 +425,7 @@ export type Database = {
           label?: string | null
           match_cargos?: string[]
           match_terms?: string[]
+          require_verified_agency?: boolean
           subject?: string
           updated_at?: string
         }
@@ -537,6 +540,43 @@ export type Database = {
           revoked_at?: string | null
           session_id?: string
           user_id?: string
+        }
+        Relationships: []
+      }
+      company_agency_checks: {
+        Row: {
+          checked_at: string
+          classification: string
+          domain: string
+          empresa: string | null
+          evidence: string | null
+          manual: boolean
+          method: string
+          source_url: string | null
+          updated_at: string
+        }
+        ComputedFields: never
+        Insert: {
+          checked_at?: string
+          classification?: string
+          domain: string
+          empresa?: string | null
+          evidence?: string | null
+          manual?: boolean
+          method?: string
+          source_url?: string | null
+          updated_at?: string
+        }
+        Update: {
+          checked_at?: string
+          classification?: string
+          domain?: string
+          empresa?: string | null
+          evidence?: string | null
+          manual?: boolean
+          method?: string
+          source_url?: string | null
+          updated_at?: string
         }
         Relationships: []
       }

@@ -139,7 +139,7 @@ const AutosendPanel = ({ onBack }: { onBack: () => void }) => {
 
       <Tabs defaultValue="resumen">
         <TabsList className="flex h-auto flex-wrap">
-          {[["resumen", "Resumen"], ["envio", "Envío automático"], ["plantillas", "Plantillas"], ["cola", "Cola de envíos"], ["historial", "Historial"], ["empresas", "Empresas protegidas"], ["contactos", "Contactos protegidos"], ["config", "Configuración"], ["salud", "Salud del remitente"]].map(([v, l]) => (
+          {[["resumen", "Resumen"], ["envio", "Envío automático"], ["plantillas", "Plantillas"], ["cola", "Cola de envíos"], ["historial", "Historial"], ["empresas", "Empresas protegidas"], ["agencias", "Agencias"], ["contactos", "Contactos protegidos"], ["config", "Configuración"], ["salud", "Salud del remitente"]].map(([v, l]) => (
             <TabsTrigger key={v} value={v}>{l}</TabsTrigger>
           ))}
         </TabsList>
@@ -213,6 +213,7 @@ const AutosendPanel = ({ onBack }: { onBack: () => void }) => {
         <TabsContent value="plantillas"><TemplatesEditor templates={templates} queue={queue} onSaved={load} /></TabsContent>
         <TabsContent value="cola"><QueueTable rows={queue.filter((q) => ["pendiente", "programado", "enviando", "revision", "error"].includes(q.status))} onChange={load} /></TabsContent>
         <TabsContent value="historial"><QueueTable rows={queue} history attempts={attempts} onChange={load} /></TabsContent>
+        <TabsContent value="agencias"><AgencyTable /></TabsContent>
         <TabsContent value="empresas"><CompaniesTable rows={companies} onChange={load} /></TabsContent>
         <TabsContent value="contactos"><PeopleTable rows={people} onChange={load} /></TabsContent>
         <TabsContent value="config"><SettingsForm settings={settings} onSaved={load} /></TabsContent>
@@ -288,6 +289,10 @@ function TemplatesEditor({ templates, queue, onSaved }: { templates: Record<stri
               <Textarea value={terms} onChange={(e) => setTerms(e.target.value)} rows={2} placeholder="Clientes: empresas o dominios separados por coma (ej. Larrain Vial, bci.cl, Falabella)" />
               <Textarea value={cargos} onChange={(e) => setCargos(e.target.value)} rows={2} placeholder="Cargos: palabras del puesto separadas por coma (ej. comunicaciones internas, cultura)" />
               <p className="text-xs text-muted-foreground">Si pones cargos, esta plantilla se usa solo para personas cuyo puesto contenga alguna de esas palabras (en cualquier empresa).</p>
+              <label className="flex items-start gap-2 text-sm">
+                <Switch checked={!!templates[kind]?.require_verified_agency} onCheckedChange={async (v) => { const { error } = await db.from("autosend_templates").update({ require_verified_agency: v }).eq("kind", kind); if (error) toast.error(error.message); else onSaved(); }} />
+                <span><b>Solo agencias de publicidad verificadas</b><br /><span className="text-xs text-muted-foreground">Además del cargo, la empresa debe estar verificada como agencia (por su sitio oficial o a mano en la pestaña Agencias). Si no está verificada, no se usa esta plantilla.</span></span>
+              </label>
             </>
           )}
         </div>
@@ -308,6 +313,7 @@ function TemplatesEditor({ templates, queue, onSaved }: { templates: Record<stri
           <div className="space-y-2 text-sm">
             <p><b>De:</b> {preview.from ?? "—"}</p>
             <p><b>Asunto:</b> {preview.subject}</p>
+            {sample && (() => { const q = queue.find((x) => x.id === sample); return q ? <p className="text-xs text-muted-foreground"><b>Plantilla asignada a {q.nombre}:</b> {q.template_kind ? (templates[q.template_kind]?.label ?? q.template_kind) : "ninguna"}{q.analysis?.plantilla_motivo ? ` — ${q.analysis.plantilla_motivo}` : ""}</p> : null; })()}
             {preview.missing?.length > 0 && <p className="text-destructive">Faltan variables: {preview.missing.join(", ")} — no se enviaría.</p>}
             <iframe title="vista previa" className="h-[480px] w-full rounded-md border border-border bg-background" sandbox="" srcDoc={preview.html} />
           </div>
@@ -364,6 +370,8 @@ function QueueTable({ rows, history, attempts = [], onChange }: { rows: any[]; h
                   <tr className="bg-muted/20"><td colSpan={7} className="space-y-1 p-3 text-xs">
                     <p><b>Motivo:</b> {r.reason ?? "—"}</p>
                     <p><b>Próxima acción:</b> {r.next_action ?? "—"} · <b>Analizado:</b> {fmt(r.analyzed_at)} · <b>Asunto:</b> {r.subject ?? "—"}</p>
+                    {r.analysis?.plantilla_motivo && <p><b>Plantilla:</b> {r.analysis.plantilla_motivo}</p>}
+                    {r.analysis?.agencia && <p className="text-muted-foreground">Agencia ({r.analysis.agencia.dominio ?? "sin dominio"}): {r.analysis.agencia.clasificacion} — {r.analysis.agencia.evidencia}</p>}
                     {r.analysis && <p className="text-muted-foreground">Gmail persona: {r.analysis.gmail_persona} · Gmail empresa: {r.analysis.gmail_empresa} · CRM: {r.analysis.crm} · campañas: {r.analysis.campañas} · último contacto: {r.analysis.ultimo_contacto ?? "—"}</p>}
                     {history && attempts.filter((a) => a.queue_id === r.id).map((a) => (
                       <p key={a.id}>Intento {fmt(a.sent_at)} → {a.email} desde {a.sender} · {a.status}{a.gmail_thread_id ? ` · hilo ${a.gmail_thread_id}` : ""}{a.error ? ` · ${a.error}` : ""}</p>
@@ -550,3 +558,52 @@ function SettingsForm({ settings, onSaved }: { settings: any; onSaved: () => voi
 }
 
 export default AutosendPanel;
+
+const AGENCY_LABEL: Record<string, string> = { agencia: "Agencia", no_agencia: "No agencia", pendiente: "Pendiente" };
+function AgencyTable() {
+  const [rows, setRows] = useState<any[]>([]);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [domain, setDomain] = useState("");
+  const [empresa, setEmpresa] = useState("");
+  const load = useCallback(async () => { try { setRows(((await autosend("agency_list")) as any).rows ?? []); } catch (e) { toast.error((e as Error).message); } }, []);
+  useEffect(() => { load(); }, [load]);
+  const verify = async (d: string, e?: string | null) => {
+    setBusy(d);
+    try { const r = ((await autosend("agency_verify", { domain: d, empresa: e ?? undefined })) as any).row; toast.success(`${d}: ${AGENCY_LABEL[r.classification]}`); await load(); } catch (err) { toast.error((err as Error).message); } finally { setBusy(null); }
+  };
+  const set = async (d: string, classification: string, e?: string | null) => {
+    try { await autosend("agency_set", { domain: d, classification, empresa: e ?? undefined }); toast.success("Clasificación guardada"); await load(); } catch (err) { toast.error((err as Error).message); }
+  };
+  return (
+    <div className="space-y-3 rounded-xl border border-border bg-card p-4">
+      <p className="text-sm text-muted-foreground">Empresas revisadas para las plantillas «Solo agencias». Se verifica el sitio oficial de cada dominio una sola vez y se guarda 90 días (los pendientes se reintentan a los 7). Tu corrección manual manda siempre.</p>
+      <div className="flex flex-wrap gap-2">
+        <Input className="w-56" value={domain} onChange={(e) => setDomain(e.target.value)} placeholder="dominio (ej. kepler.cl)" />
+        <Input className="w-56" value={empresa} onChange={(e) => setEmpresa(e.target.value)} placeholder="Empresa (opcional)" />
+        <Button variant="outline" disabled={!domain.trim() || !!busy} onClick={() => verify(domain.trim().toLowerCase(), empresa.trim() || null)}>{busy === domain.trim().toLowerCase() ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />} Verificar sitio</Button>
+      </div>
+      <div className="overflow-auto">
+        <table className="w-full text-sm">
+          <thead><tr className="text-left text-xs text-muted-foreground"><th className="p-2">Dominio</th><th className="p-2">Empresa</th><th className="p-2">Clasificación</th><th className="p-2">Evidencia</th><th className="p-2">Fecha</th><th className="p-2">Corregir</th></tr></thead>
+          <tbody>
+            {rows.length === 0 && <tr><td colSpan={6} className="p-3 text-muted-foreground">Aún no hay empresas revisadas.</td></tr>}
+            {rows.map((r) => (
+              <tr key={r.domain} className="border-t border-border align-top">
+                <td className="p-2 font-medium">{r.domain}</td>
+                <td className="p-2">{r.empresa ?? "—"}</td>
+                <td className="p-2"><Badge variant={r.classification === "agencia" ? "default" : r.classification === "no_agencia" ? "secondary" : "outline"}>{AGENCY_LABEL[r.classification]}</Badge>{r.manual && <span className="ml-1 text-xs text-muted-foreground">(manual)</span>}</td>
+                <td className="max-w-md p-2 text-xs">{r.evidence ?? "—"}{r.source_url && <> · <a className="underline" href={r.source_url} target="_blank" rel="noreferrer">fuente</a></>}</td>
+                <td className="p-2 text-xs">{fmt(r.checked_at)}</td>
+                <td className="p-2"><div className="flex flex-wrap gap-1">
+                  <Button size="sm" variant="outline" onClick={() => set(r.domain, "agencia", r.empresa)}>Agencia</Button>
+                  <Button size="sm" variant="outline" onClick={() => set(r.domain, "no_agencia", r.empresa)}>No agencia</Button>
+                  <Button size="sm" variant="ghost" disabled={busy === r.domain} onClick={() => verify(r.domain, r.empresa)}>{busy === r.domain ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}</Button>
+                </div></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

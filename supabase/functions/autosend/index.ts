@@ -4,7 +4,8 @@ import { requireOwner } from '../_shared/ccpGuard.ts'
 import { generateResponse } from 'npm:@lovable.dev/ai-gateway'
 import {
   norm, companyKey, domainOf, cleanDomain, shortCompany, greetingName, renderTemplate, buildRaw,
-  santiagoNow, inWindow, sendsThisTick, matchProtectedCompany, type ProtectedCompany, rankDomains, pickTemplate, resolveKind } from './lib.ts'
+  santiagoNow, inWindow, sendsThisTick, matchProtectedCompany, type ProtectedCompany, rankDomains, selectTemplate, needsAgencyCheck, resolveKind } from './lib.ts'
+import { agencyStatus, companyDomain } from './agency.ts'
 
 const GW = 'https://connector-gateway.lovable.dev/google_mail/gmail/v1'
 const GW_BATCH = 'https://connector-gateway.lovable.dev/google_mail/batch/gmail/v1'
@@ -208,12 +209,18 @@ async function analyze(db: Db, ctx: Ctx, row: any) {
       ?? (aps ?? []).find((a: any) => full && norm(a.nombre).startsWith(full))
     cargo = hit?.cargo ?? null
   }
-  kind = pickTemplate(Object.values(ctx.templates), kind, [row.empresa, empresa_corta], [row.mail1, row.mail2, row.web], cargo)
+  const tlist = Object.values(ctx.templates)
+  let agency: any = null
+  if (needsAgencyCheck(tlist, kind, cargo)) agency = await agencyStatus(db, companyDomain(row), row.empresa ?? null)
+  const choice = selectTemplate(tlist, kind, [row.empresa, empresa_corta], [row.mail1, row.mail2, row.web], cargo, agency?.classification ?? null)
+  const analysis2 = { ...analysis, plantilla_motivo: choice.reason, ...(agency ? { agencia: { dominio: agency.domain, clasificacion: agency.classification, fuente: agency.source_url, evidencia: agency.evidence } } : {}) }
+  if (choice.hold) return done('revision', cat, choice.reason, { analysis: analysis2, cargo, template_kind: null, next_action: 'Revisar la empresa en Mi correo › Agencias' })
+  kind = choice.kind
   const tpl = ctx.templates[kind]
-  if (!tpl) return done('revision', cat, `Falta una plantilla de ${kind === 'reactivacion' ? 'reactivación' : 'presentación'}`, { analysis })
+  if (!tpl) return done('revision', cat, `Falta una plantilla de ${kind === 'reactivacion' ? 'reactivación' : 'presentación'}`, { analysis: analysis2 })
   const r = renderTemplate(tpl, { nombre: greetingName(row.nombre), empresa_corta })
-  if (r.missing.length) return done('revision', cat, `Faltan datos para la plantilla: ${r.missing.join(', ')}`, { analysis })
-  return done('programado', cat, motivo, { analysis, cargo, template_kind: kind, subject: r.subject, next_action: 'Envío en el próximo horario' })
+  if (r.missing.length) return done('revision', cat, `Faltan datos para la plantilla: ${r.missing.join(', ')}`, { analysis: analysis2 })
+  return done('programado', cat, motivo, { analysis: analysis2, cargo, template_kind: kind, subject: r.subject, next_action: 'Envío en el próximo horario' })
 }
 
 async function enqueueAgentContacts(db: Db, baseId?: string) {
@@ -314,6 +321,14 @@ async function sentToday(db: Db) {
 }
 
 async function sendOne(db: Db, ctx: Ctx, sender: any, row: any) {
+  // Agency-only template: last gate right before sending (cache only, never sends to an unverified company)
+  if (ctx.templates[row.template_kind]?.require_verified_agency) {
+    const a = await agencyStatus(db, companyDomain(row), row.empresa ?? null, { cacheOnly: true })
+    if (a.classification !== 'agencia') {
+      await db.from('autosend_queue').update({ status: 'revision', reason: `Plantilla de agencias bloqueada: empresa ${a.domain ?? 'sin dominio'} no verificada como agencia`, next_action: 'Revisar la empresa en Mi correo › Agencias' }).eq('id', row.id)
+      return false
+    }
+  }
   const email = row.current_email
   const { error: dupErr, data: att } = await db.from('autosend_attempts').insert({ queue_id: row.id, email, sender: sender.email, subject: row.subject, template_kind: row.template_kind, status: 'enviando' }).select().single()
   if (dupErr) { await db.from('autosend_queue').update({ status: 'excluido_historial', reason: 'Duplicado evitado: ya hubo un intento a esta dirección' }).eq('id', row.id); return false }
@@ -432,6 +447,26 @@ Deno.serve(async (req) => {
     }
     const ctx = await loadCtx(db)
     switch (body.action) {
+      case 'agency_list': {
+        const { data, error } = await db.from('company_agency_checks').select('*').order('updated_at', { ascending: false }).limit(500)
+        if (error) return json({ error: error.message }, 500)
+        return json({ rows: data })
+      }
+      case 'agency_set': {
+        const domain = typeof body.domain === 'string' ? body.domain.toLowerCase().trim() : ''
+        const cls = body.classification
+        if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain) || !['agencia', 'no_agencia', 'pendiente'].includes(cls)) return json({ error: 'Dominio o clasificación inválidos' }, 400)
+        const note = typeof body.evidence === 'string' ? body.evidence.slice(0, 300) : ''
+        const { error } = await db.from('company_agency_checks').upsert({ domain, empresa: typeof body.empresa === 'string' ? body.empresa.slice(0, 200) : undefined, classification: cls, manual: cls !== 'pendiente', method: 'manual', evidence: note || 'Corrección manual', checked_at: new Date().toISOString() }, { onConflict: 'domain' })
+        if (error) return json({ error: error.message }, 500)
+        await log(db, `Agencia corregida a mano: ${domain} → ${cls}`)
+        return json({ ok: true })
+      }
+      case 'agency_verify': {
+        const domain = typeof body.domain === 'string' ? body.domain.toLowerCase().trim() : ''
+        if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) return json({ error: 'Dominio inválido' }, 400)
+        return json({ row: await agencyStatus(db, domain, typeof body.empresa === 'string' ? body.empresa.slice(0, 200) : null, { force: true }) })
+      }
       case 'find_domain': {
         const name = String(body.name ?? '').trim().slice(0, 80)
         if (name.length < 2) return json({ error: 'Escribe el nombre de la empresa' }, 400)

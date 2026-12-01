@@ -89,3 +89,50 @@ Deno.test('pickTemplate by cargo: internal comms only', () => {
   assertEquals(pickTemplate(list, 'presentacion', ['Forus'], [], null), 'presentacion')
   assertEquals(pickTemplate(list, 'reactivacion', ['Forus'], [], 'Subgerente de Cultura'), 'reactivacion')
 })
+
+import { selectTemplate, needsAgencyCheck } from './lib.ts'
+import { acceptVerdict, isPrivateIp, isAllowedHost, companyDomain, isFresh } from './agency.ts'
+
+const TPLS = [
+  { kind: 'c_tipica', label: 'TIPICA', base_kind: 'presentacion', match_cargos: [], match_terms: [] },
+  { kind: 'c_pub', label: 'PUBLSHISTAS', base_kind: 'presentacion', match_cargos: ['account manager', 'productor ejecutivo'], match_terms: [], require_verified_agency: true },
+  { kind: 'reactivacion', base_kind: 'reactivacion', match_cargos: [], match_terms: [] },
+]
+const pick = (cargo: string, agency: 'agencia' | 'no_agencia' | 'pendiente' | null) =>
+  selectTemplate(TPLS, 'presentacion', ['Empresa'], ['x@empresa.cl'], cargo, agency)
+
+Deno.test('agency template: Account Manager at a bank (not agency) gets the general template', () => {
+  const r = pick('Account Manager Banca Personas', 'no_agencia')
+  assertEquals(r.kind, 'c_tipica'); assert(!r.hold); assert(r.reason.includes('no es agencia'))
+})
+Deno.test('agency template: productor ejecutivo at a verified agency gets PUBLSHISTAS', () => {
+  const r = pick('Productor Ejecutivo', 'agencia')
+  assertEquals(r.kind, 'c_pub'); assert(!r.hold)
+})
+Deno.test('agency template: unknown company is held, never gets the agency mail', () => {
+  const r = pick('Productor Ejecutivo', null)
+  assert(r.hold); assert(r.reason.includes('Pendiente'))
+  assert(pickTemplate(TPLS, 'presentacion', [], [], 'Productor Ejecutivo') !== 'c_pub')
+})
+Deno.test('agency template: cargo match without evidence (pending) is not enough', () => {
+  const r = pick('Account Manager', 'pendiente')
+  assert(r.hold); assert(needsAgencyCheck(TPLS, 'presentacion', 'Account Manager'))
+  assert(!needsAgencyCheck(TPLS, 'presentacion', 'Gerente de Finanzas'))
+  assertEquals(pick('Gerente de Finanzas', null).kind, 'c_tipica')
+})
+Deno.test('agency verdict needs a literal quote from the site', () => {
+  const page = 'Somos una agencia creativa que desarrolla campañas publicitarias para nuestros clientes. Agencia Kepler.'
+  assertEquals(acceptVerdict({ clasificacion: 'agencia', confianza: 0.9, evidencia: 'agencia creativa que desarrolla campañas publicitarias para nuestros clientes', empresa_coincide: true }, page, 'Kepler', 'kepler.cl').classification, 'agencia')
+  assertEquals(acceptVerdict({ clasificacion: 'agencia', confianza: 0.9, evidencia: 'agencia líder en publicidad de Chile', empresa_coincide: true }, page, 'Kepler', 'kepler.cl').classification, 'pendiente')
+  assertEquals(acceptVerdict({ clasificacion: 'agencia', confianza: 0.4, evidencia: 'agencia creativa que desarrolla campañas publicitarias', empresa_coincide: true }, page, 'Kepler', 'kepler.cl').classification, 'pendiente')
+})
+Deno.test('SSRF guard and domain rules', () => {
+  for (const ip of ['127.0.0.1', '10.1.2.3', '169.254.169.254', '192.168.0.1', '172.20.0.1', '100.64.0.1', '::1', 'fd00::1', '::ffff:10.0.0.1']) assert(isPrivateIp(ip), ip)
+  assert(!isPrivateIp('8.8.8.8'))
+  assert(!isAllowedHost('localhost')); assert(!isAllowedHost('10.0.0.1')); assert(!isAllowedHost('db.internal')); assert(isAllowedHost('kepler.cl'))
+  assertEquals(companyDomain({ mail1: 'ana@gmail.com', web: 'www.kepler.cl' }), 'kepler.cl')
+  assertEquals(companyDomain({ mail1: 'ana@gmail.com' }), null)
+  assert(isFresh({ classification: 'agencia', manual: false, checked_at: new Date(Date.now() - 80 * 86400000).toISOString() }))
+  assert(!isFresh({ classification: 'agencia', manual: false, checked_at: new Date(Date.now() - 95 * 86400000).toISOString() }))
+  assert(isFresh({ classification: 'no_agencia', manual: true, checked_at: '2020-01-01' }))
+})

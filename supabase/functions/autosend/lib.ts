@@ -157,26 +157,56 @@ export function rankDomains(headers: string[], name: string, exclude: Set<string
     .map((d) => ({ domain: d, hits: count.get(d)!, matches_name: score(d) >= 1000 }))
 }
 
-export interface TemplateRow { kind: string; base_kind?: string | null; match_terms?: string[] | null; match_cargos?: string[] | null }
-/** Client-specific template whose terms match the company name or email/web domain; else the general one. */
-export function pickTemplate(list: TemplateRow[], base: string, companies: (string | null | undefined)[], emails: (string | null | undefined)[], cargo?: string | null): string {
+export interface TemplateRow { kind: string; label?: string | null; base_kind?: string | null; match_terms?: string[] | null; match_cargos?: string[] | null; require_verified_agency?: boolean | null }
+export type AgencyStatus = 'agencia' | 'no_agencia' | 'pendiente' | null | undefined
+export interface TemplateChoice { kind: string; reason: string; hold?: boolean }
+const cargoHit = (t: TemplateRow, c: string) => c ? (t.match_cargos ?? []).find((x) => { const n = norm(x); return n.length >= 3 && c.includes(n) }) ?? null : null
+const tname = (t: TemplateRow) => t.label || t.kind
+/** True when some agency-only template of this base matches the cargo, so the company must be checked. */
+export function needsAgencyCheck(list: TemplateRow[], base: string, cargo?: string | null): boolean {
   const c = norm(cargo ?? '')
-  if (c) for (const t of list) {
+  return list.some((t) => (t.base_kind ?? t.kind) === base && t.require_verified_agency && !!cargoHit(t, c))
+}
+/**
+ * Template choice with its reason. Agency-only templates need BOTH a cargo match and a company verified as agency
+ * (the cargo is never evidence of industry). Unverified -> another template whose own rules match, else hold (pending).
+ */
+export function selectTemplate(list: TemplateRow[], base: string, companies: (string | null | undefined)[], emails: (string | null | undefined)[], cargo?: string | null, agency?: AgencyStatus): TemplateChoice {
+  const c = norm(cargo ?? '')
+  const notes: string[] = []
+  let pendingAgency: TemplateRow | null = null
+  for (const t of list) {
     if ((t.base_kind ?? t.kind) !== base) continue
-    if ((t.match_cargos ?? []).some((x) => { const n = norm(x); return n.length >= 3 && c.includes(n) })) return t.kind
+    const hit = cargoHit(t, c)
+    if (!hit) continue
+    if (t.require_verified_agency) {
+      if (agency === 'agencia') return { kind: t.kind, reason: `Cargo coincide con «${hit}» y la empresa está verificada como agencia → ${tname(t)}` }
+      if (agency === 'no_agencia') notes.push(`${tname(t)} descartada: la empresa no es agencia`)
+      else { pendingAgency ??= t; notes.push(`${tname(t)} descartada: empresa sin verificar como agencia`) }
+      continue
+    }
+    return { kind: t.kind, reason: [...notes, `Cargo coincide con «${hit}» → ${tname(t)}`].join('. ') }
   }
   const keys = companies.map(companyKey).filter(Boolean)
   const doms = emails.map((e) => (e ?? '').includes('@') ? domainOf(e) : cleanDomain(e)).filter(Boolean)
   for (const t of list) {
     if (t.kind === base || (t.base_kind ?? t.kind) !== base) continue
-    if ((t.match_cargos ?? []).length) continue
+    if ((t.match_cargos ?? []).length || t.require_verified_agency) continue
     for (const term of t.match_terms ?? []) {
       const tk = companyKey(term), td = cleanDomain(term)
-      if (td.includes('.') && doms.some((d) => d === td || d.endsWith('.' + td))) return t.kind
-      if (tk.length >= 3 && keys.some((k) => k === tk || k.includes(tk))) return t.kind
+      if ((td.includes('.') && doms.some((d) => d === td || d.endsWith('.' + td))) || (tk.length >= 3 && keys.some((k) => k === tk || k.includes(tk))))
+        return { kind: t.kind, reason: [...notes, `Cliente coincide con «${term}» → ${tname(t)}`].join('. ') }
     }
   }
-  return resolveKind(list, base) ?? base
+  if (pendingAgency) return { kind: pendingAgency.kind, hold: true, reason: [...notes, 'Pendiente: verificar si la empresa es agencia antes de enviar'].join('. ') }
+  const g = resolveKind(list.filter((t) => !t.require_verified_agency), base) ?? base
+  const gt = list.find((t) => t.kind === g)
+  return { kind: g, reason: [...notes, `Plantilla general → ${gt ? tname(gt) : g}`].join('. ') }
+}
+/** Client-specific template whose terms match the company name or email/web domain; else the general one. */
+export function pickTemplate(list: TemplateRow[], base: string, companies: (string | null | undefined)[], emails: (string | null | undefined)[], cargo?: string | null): string {
+  const r = selectTemplate(list, base, companies, emails, cargo, null)
+  return r.hold ? (resolveKind(list.filter((t) => !t.require_verified_agency), base) ?? base) : r.kind
 }
 
 const baseOf = (t: TemplateRow) => t.base_kind ?? t.kind
